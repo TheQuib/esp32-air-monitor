@@ -134,6 +134,6 @@ Open the device's web page and select **Factory Reset**. This clears the Wi-Fi s
 
 ## License
 - Code and config: MIT
-- Case filesa nd guide: [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)
+- Case files and guide: [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)
 
 The compiled firmware includes ESPHome, which is covered by its own licenses.
