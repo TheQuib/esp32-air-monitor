@@ -1,0 +1,641 @@
+# Air Monitor — LilyGO T-Display-S3 + ENS160/AHT21
+# One config for every unit; each device gets a unique name from its MAC.
+# Change `greeting` per person before flashing.
+#
+# Buttons (device on its side; "top" is set by the Flip Display setting)
+#   Top:    tap = next screen (air > climate > Wi-Fi > diagnostics), also skips the intro. Hold 3 s = flip display.
+#   Bottom: tap = brightness, hold 3 s = Wi-Fi on/off.
+# The last screen shown is restored after a restart.
+#
+# Wi-Fi is off by default. No credentials are built in — users join "Air Monitor Setup" to pick their network.
+#
+# ENS160 notes: the first time it's ever powered on it needs up to 1 hour before it reports.
+# After that, about 3 minutes after every power-on.
+
+substitutions:
+  name: air-monitor
+  friendly_name: Air Monitor
+  greeting: "Hi there!"
+  ens160_address: "0x53"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: true
+  on_boot:
+    - priority: -100
+      then:
+        - script.execute: set_brightness
+        - script.execute: apply_rotation
+        - lambda: |-
+            id(boot_t0) = millis();
+            // Probe every I2C address so the diagnostics screen can show what's wired up.
+            std::string found;
+            for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+              if (id(bus_a).write(addr, nullptr, 0) == i2c::ERROR_OK) {
+                char buf[8];
+                snprintf(buf, sizeof(buf), "0x%02X ", addr);
+                found += buf;
+              }
+            }
+            if (found.empty()) found = "none";
+            id(i2c_found) = found;
+            ESP_LOGI("diag", "I2C devices found: %s", found.c_str());
+        - component.update: i2c_devices
+        - if:
+            condition:
+              lambda: 'return id(wifi_on);'
+            then:
+              - wifi.enable:
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: DEBUG
+
+# No encryption key, so any Home Assistant install can adopt it.
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  enable_on_boot: false
+  reboot_timeout: 0s
+  ap:
+    ssid: "Air Monitor Setup"
+  on_connect:
+    - globals.set:
+        id: ever_connected
+        value: 'true'
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  local: true
+
+globals:
+  - id: wifi_on
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: ever_connected
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: offline_minutes
+    type: int
+    restore_value: false
+    initial_value: '0'
+  - id: bright_idx
+    type: int
+    restore_value: true
+    initial_value: '0'
+  # 0 = air, 1 = climate, 2 = Wi-Fi, 3 = diagnostics
+  - id: screen
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: flipped
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: boot_t0
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: boot_done
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: tick
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: i2c_found
+    type: std::string
+    restore_value: false
+    initial_value: '"scanning"'
+
+script:
+  - id: toggle_wifi
+    then:
+      - if:
+          condition:
+            lambda: 'return id(wifi_on);'
+          then:
+            - globals.set:
+                id: wifi_on
+                value: 'false'
+            - wifi.disable:
+          else:
+            - globals.set:
+                id: wifi_on
+                value: 'true'
+            - globals.set:
+                id: offline_minutes
+                value: '0'
+            - wifi.enable:
+      - globals.set:
+          id: boot_done
+          value: 'true'
+      - globals.set:
+          id: screen
+          value: '2'
+      - component.update: lcd
+
+  - id: apply_rotation
+    then:
+      - lambda: |-
+          id(lcd).set_rotation(id(flipped) ? display::DISPLAY_ROTATION_90_DEGREES : display::DISPLAY_ROTATION_270_DEGREES);
+          id(lcd).update();
+
+  # phys: 0 = GPIO0 button, 1 = GPIO14 button. Which one is "top" depends on the flip setting.
+  - id: btn_press
+    parameters:
+      phys: int
+    then:
+      - lambda: |-
+          bool top = (phys == 0) != id(flipped);
+          if (top) {
+            if (!id(boot_done)) id(boot_done) = true;
+            else id(screen) = (id(screen) + 1) % 4;
+            id(lcd).update();
+          } else {
+            id(bright_idx) = (id(bright_idx) + 1) % 3;
+            id(set_brightness).execute();
+          }
+
+  - id: btn_hold
+    parameters:
+      phys: int
+    then:
+      - lambda: |-
+          bool top = (phys == 0) != id(flipped);
+          if (top) {
+            id(flipped) = !id(flipped);
+            id(apply_rotation).execute();
+            id(flip_switch).publish_state(id(flipped));
+          } else {
+            id(toggle_wifi).execute();
+          }
+
+  - id: set_brightness
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: !lambda |-
+            const float levels[] = {1.0, 0.5, 0.15};
+            return levels[id(bright_idx) % 3];
+
+interval:
+  # Redraw: fast during the startup animation, moderate on the air screen (blink/bob), slow elsewhere.
+  - interval: 100ms
+    then:
+      - lambda: |-
+          id(tick)++;
+          bool redraw;
+          if (!id(boot_done)) redraw = true;
+          else if (id(screen) == 0) redraw = (id(tick) % 2 == 0);
+          else redraw = (id(tick) % 10 == 0);
+          if (redraw) id(lcd).update();
+
+  # Turn the setup hotspot off after 15 min if the device never joined a network.
+  # Once it has connected, a router outage won't turn Wi-Fi off.
+  - interval: 1min
+    then:
+      - if:
+          condition:
+            lambda: 'return id(wifi_on) && !id(ever_connected) && !wifi::global_wifi_component->is_connected();'
+          then:
+            - lambda: 'id(offline_minutes) += 1;'
+            - if:
+                condition:
+                  lambda: 'return id(offline_minutes) >= 15;'
+                then:
+                  - globals.set:
+                      id: wifi_on
+                      value: 'false'
+                  - wifi.disable:
+
+i2c:
+  id: bus_a
+  sda: GPIO43
+  scl: GPIO44
+  scan: true
+
+spi:
+  - type: octal
+    clk_pin: 8
+    data_pins:
+      - 39
+      - 40
+      - 41
+      - 42
+      - number: 45
+        ignore_strapping_warning: true
+      - number: 46
+        ignore_strapping_warning: true
+      - 47
+      - 48
+
+output:
+  - platform: ledc
+    pin: GPIO38
+    id: backlight_pwm
+    frequency: 2000Hz
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    id: backlight
+    name: Screen
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0s
+
+binary_sensor:
+  - platform: gpio
+    id: btn_gpio0
+    internal: true
+    pin:
+      number: GPIO0
+      inverted: true
+      ignore_strapping_warning: true
+    on_multi_click:
+      - timing:
+          - ON for at least 3s
+        then:
+          - script.execute:
+              id: btn_hold
+              phys: 0
+      - timing:
+          - ON for at most 1s
+          - OFF for at least 0.2s
+        then:
+          - script.execute:
+              id: btn_press
+              phys: 0
+
+  - platform: gpio
+    id: btn_gpio14
+    internal: true
+    pin:
+      number: GPIO14
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    on_multi_click:
+      - timing:
+          - ON for at least 3s
+        then:
+          - script.execute:
+              id: btn_hold
+              phys: 1
+      - timing:
+          - ON for at most 1s
+          - OFF for at least 0.2s
+        then:
+          - script.execute:
+              id: btn_press
+              phys: 1
+
+switch:
+  - platform: template
+    id: flip_switch
+    name: Flip Display
+    entity_category: config
+    lambda: 'return id(flipped);'
+    turn_on_action:
+      - globals.set:
+          id: flipped
+          value: 'true'
+      - script.execute: apply_rotation
+    turn_off_action:
+      - globals.set:
+          id: flipped
+          value: 'false'
+      - script.execute: apply_rotation
+
+sensor:
+  - platform: aht10
+    id: aht
+    variant: AHT20
+    update_interval: 30s
+    temperature:
+      id: temp_c
+      name: Temperature
+      filters:
+        # ENS160 heater warms the AHT21. Tune against a known thermometer.
+        - offset: -1.5
+    humidity:
+      id: humidity
+      name: Humidity
+
+  - platform: ens160_i2c
+    id: ens
+    address: ${ens160_address}
+    update_interval: 30s
+    eco2:
+      id: eco2
+      name: CO2 (estimated)
+    tvoc:
+      id: tvoc
+      name: TVOC
+    aqi:
+      id: aqi
+      name: Air Quality Index
+    compensation:
+      temperature: temp_c
+      humidity: humidity
+
+  - platform: uptime
+    id: uptime_s
+    name: Uptime
+    update_interval: 60s
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_addr
+      name: IP Address
+
+  - platform: template
+    id: air_status
+    name: Air Status
+    update_interval: 30s
+    lambda: |-
+      if (id(ens).is_failed()) return {"Sensor not found"};
+      if (!id(eco2).has_state()) return {"Warming up"};
+      float v = id(eco2).state;
+      if (v < 800) return {"Good"};
+      if (v < 1200) return {"Fair"};
+      return {"Poor"};
+
+  - platform: template
+    id: i2c_devices
+    name: I2C Devices
+    entity_category: diagnostic
+    update_interval: never
+    lambda: 'return id(i2c_found);'
+
+  - platform: template
+    id: sensor_status
+    name: Sensor Status
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: |-
+      std::string s = "ENS160: ";
+      if (id(ens).is_failed()) s += "not found";
+      else if (id(ens).status_has_warning()) s += "error";
+      else if (!id(eco2).has_state()) s += "starting up";
+      else s += "OK";
+      s += ", AHT21: ";
+      s += id(aht).is_failed() ? "not found" : (id(temp_c).has_state() ? "OK" : "starting up");
+      return s;
+
+button:
+  - platform: restart
+    name: Restart
+  - platform: factory_reset
+    name: Factory Reset
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: font_num
+    size: 52
+    glyphs: "0123456789-"
+  - file: "gfonts://Roboto@500"
+    id: font_lg
+    size: 26
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Roboto"
+    id: font_md
+    size: 18
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Roboto"
+    id: font_sm
+    size: 14
+    glyphsets: [GF_Latin_Core]
+
+color:
+  - id: c_good
+    hex: "22C55E"
+  - id: c_fair
+    hex: "EAB308"
+  - id: c_poor
+    hex: "EF4444"
+  - id: c_dim
+    hex: "9CA3AF"
+  - id: c_cloud
+    hex: "E8EEF5"
+  - id: c_ink
+    hex: "1B1B1B"
+
+display:
+  - platform: mipi_spi
+    model: t-display-s3
+    id: lcd
+    rotation: 270
+    update_interval: never
+    lambda: |-
+      const float PI_F = 3.14159265f;
+      const float t = (millis() - id(boot_t0)) / 1000.0f;
+      const int W = it.get_width();
+      const int H = it.get_height();
+      it.fill(Color::BLACK);
+
+      auto fade = [](Color c, float a) -> Color {
+        if (a < 0) a = 0;
+        if (a > 1) a = 1;
+        return Color((uint8_t) (c.r * a), (uint8_t) (c.g * a), (uint8_t) (c.b * a));
+      };
+
+      // Thick line drawn as a row of dots
+      auto thick = [&](float x0, float y0, float x1, float y1, float w, Color c) {
+        float len = hypotf(x1 - x0, y1 - y0);
+        int n = std::max(2, (int) (len / std::max(1.0f, w * 0.5f)));
+        int r = std::max(1, (int) roundf(w / 2));
+        for (int i = 0; i <= n; i++) {
+          float p = (float) i / n;
+          it.filled_circle((int) (x0 + (x1 - x0) * p), (int) (y0 + (y1 - y0) * p), r, c);
+        }
+      };
+
+      auto arc = [&](float cx, float cy, float rad, float a0, float a1, float w, Color c) {
+        const int steps = 10;
+        float px = cx + rad * cosf(a0), py = cy + rad * sinf(a0);
+        for (int i = 1; i <= steps; i++) {
+          float a = a0 + (a1 - a0) * i / steps;
+          float x = cx + rad * cosf(a), y = cy + rad * sinf(a);
+          thick(px, py, x, y, w, c);
+          px = x;
+          py = y;
+        }
+      };
+
+      auto cloud = [&](float cx, float cy, float s, Color c) {
+        const float puffs[5][3] = {{-30, 8, 22}, {0, -6, 30}, {30, 6, 24}, {-12, 14, 20}, {14, 14, 20}};
+        for (auto &p : puffs)
+          it.filled_circle((int) (cx + p[0] * s), (int) (cy + p[1] * s), (int) (p[2] * s), c);
+      };
+
+      // mood: 0 = happy, 1 = neutral, 2 = unhappy
+      auto face = [&](float cx, float cy, float s, int mood, bool blink, Color k) {
+        float ex = 11 * s, ey = cy + 2 * s, w = 3 * s, e = 4 * s;
+        for (int d = -1; d <= 1; d += 2) {
+          float x = cx + d * ex;
+          if (mood == 2) {
+            thick(x - e, ey - e, x + e, ey + e, w, k);
+            thick(x + e, ey - e, x - e, ey + e, w, k);
+          } else if (blink) {
+            thick(x - e, ey, x + e, ey, w, k);
+          } else {
+            it.filled_circle((int) x, (int) ey, (int) (3.5f * s), k);
+          }
+        }
+        float my = cy + 14 * s;
+        if (mood == 0) arc(cx, my - 4 * s, 7 * s, 0.15f * PI_F, 0.85f * PI_F, w, k);
+        else if (mood == 1) thick(cx - 6 * s, my, cx + 6 * s, my, w, k);
+        else arc(cx, my + 5 * s, 7 * s, 1.15f * PI_F, 1.85f * PI_F, w, k);
+      };
+
+      // ---------- Startup animation ----------
+      const float T_GREET = 2.8f, T_MOVE = 5.6f, T_END = 6.6f;
+      if (!id(boot_done) && t >= T_END) id(boot_done) = true;
+
+      if (!id(boot_done)) {
+        std::string msg = "${greeting}";
+        if (t < T_MOVE) {
+          float a = t / 0.6f;
+          float s = 1.0f;
+          if (t > 1.3f && t < 2.7f) s = 1.0f + 0.14f * sinf((t - 1.3f) / 1.4f * PI_F);
+          bool blink = (t > 0.8f && t < 0.95f) || (t > 1.05f && t < 1.2f) || (t > 4.4f && t < 4.55f);
+          cloud(160, 70, s, fade(id(c_cloud), a));
+          if (a > 0.5f) face(160, 70, s, 0, blink, id(c_ink));
+          if (t > T_GREET) {
+            size_t n = std::min(msg.size(), (size_t) ((t - T_GREET) / 0.1f));
+            it.print(W / 2, 140, id(font_lg), Color::WHITE, TextAlign::CENTER, msg.substr(0, n).c_str());
+          }
+        } else {
+          float p = (t - T_MOVE) / (T_END - T_MOVE);
+          p = p < 0.5f ? 2 * p * p : 1 - powf(-2 * p + 2, 2) / 2;
+          float cx = 160 + (78 - 160) * p, cy = 70 + (78 - 70) * p, s = 1.0f + (0.95f - 1.0f) * p;
+          cloud(cx, cy, s, id(c_cloud));
+          face(cx, cy, s, 0, false, id(c_ink));
+          it.print(W / 2, 140, id(font_lg), fade(Color::WHITE, 1 - p), TextAlign::CENTER, msg.c_str());
+        }
+        return;
+      }
+
+      // ---------- Screen 0: air quality ----------
+      if (id(screen) == 0) {
+        const int RX = 232;
+        if (id(ens).is_failed()) {
+          cloud(78, 78, 0.95f, id(c_cloud));
+          face(78, 78, 0.95f, 2, false, id(c_ink));
+          it.print(RX, 50, id(font_lg), id(c_poor), TextAlign::CENTER, "Sensor");
+          it.print(RX, 80, id(font_lg), id(c_poor), TextAlign::CENTER, "not found");
+          it.printf(RX, 115, id(font_sm), id(c_dim), TextAlign::CENTER, "I2C: %s", id(i2c_found).c_str());
+          it.print(RX, 140, id(font_sm), id(c_dim), TextAlign::CENTER, "Check wiring");
+          return;
+        }
+        if (!id(eco2).has_state()) {
+          float bob = sinf(t * 4) * 3;
+          cloud(78, 78 + bob, 0.95f, id(c_cloud));
+          face(78, 78 + bob, 0.95f, 1, false, id(c_ink));
+          int dots = 1 + ((int) (t * 3)) % 3;
+          it.print(RX, 62, id(font_md), id(c_dim), TextAlign::CENTER, "Sniffing");
+          it.printf(RX, 88, id(font_md), id(c_dim), TextAlign::CENTER, "the air%.*s", dots, "...");
+          float up = id(uptime_s).has_state() ? id(uptime_s).state : millis() / 1000.0f;
+          if (up > 240) it.print(RX, 130, id(font_sm), id(c_dim), TextAlign::CENTER, "First use: up to 1 hour");
+          return;
+        }
+        float v = id(eco2).state;
+        int mood = v < 800 ? 0 : (v < 1200 ? 1 : 2);
+        Color c = mood == 0 ? id(c_good) : (mood == 1 ? id(c_fair) : id(c_poor));
+        const char *label = mood == 0 ? "Good" : (mood == 1 ? "Fair" : "Open a window");
+        float bob = sinf(t * 2) * 2;
+        bool blink = fmodf(t, 4.0f) < 0.15f;
+        it.filled_rectangle(0, 0, 8, H, c);
+        cloud(78, 78 + bob, 0.95f, id(c_cloud));
+        face(78, 78 + bob, 0.95f, mood, blink, id(c_ink));
+        it.printf(RX, 62, id(font_num), c, TextAlign::CENTER, "%.0f", v);
+        it.print(RX, 100, id(font_sm), id(c_dim), TextAlign::CENTER, "ppm CO2");
+        it.print(RX, 132, mood == 2 ? id(font_md) : id(font_lg), c, TextAlign::CENTER, label);
+        return;
+      }
+
+      // ---------- Screen 1: temperature, humidity, VOCs ----------
+      if (id(screen) == 1) {
+        it.print(16, 35, id(font_md), id(c_dim), TextAlign::CENTER_LEFT, "Temperature");
+        it.print(16, 85, id(font_md), id(c_dim), TextAlign::CENTER_LEFT, "Humidity");
+        it.print(16, 135, id(font_md), id(c_dim), TextAlign::CENTER_LEFT, "VOCs");
+        if (id(temp_c).has_state())
+          it.printf(W - 16, 35, id(font_lg), Color::WHITE, TextAlign::CENTER_RIGHT, "%.0f°F", id(temp_c).state * 1.8f + 32);
+        else
+          it.print(W - 16, 35, id(font_lg), id(c_dim), TextAlign::CENTER_RIGHT, "--");
+        if (id(humidity).has_state())
+          it.printf(W - 16, 85, id(font_lg), Color::WHITE, TextAlign::CENTER_RIGHT, "%.0f%%", id(humidity).state);
+        else
+          it.print(W - 16, 85, id(font_lg), id(c_dim), TextAlign::CENTER_RIGHT, "--");
+        if (id(tvoc).has_state())
+          it.printf(W - 16, 135, id(font_lg), Color::WHITE, TextAlign::CENTER_RIGHT, "%.0f ppb", id(tvoc).state);
+        else
+          it.print(W - 16, 135, id(font_lg), id(c_dim), TextAlign::CENTER_RIGHT, "--");
+        return;
+      }
+
+      // ---------- Screen 2: Wi-Fi ----------
+      if (id(screen) == 2) {
+        if (!id(wifi_on)) {
+          it.print(W / 2, 55, id(font_lg), Color::WHITE, TextAlign::CENTER, "Wi-Fi off");
+          it.print(W / 2, 105, id(font_md), id(c_dim), TextAlign::CENTER, "Hold bottom button 3 s");
+          it.print(W / 2, 130, id(font_md), id(c_dim), TextAlign::CENTER, "to turn on");
+        } else if (wifi::global_wifi_component->is_connected()) {
+          it.print(W / 2, 55, id(font_lg), id(c_good), TextAlign::CENTER, "Wi-Fi on");
+          it.printf(W / 2, 105, id(font_md), Color::WHITE, TextAlign::CENTER, "http://%s", id(ip_addr).state.c_str());
+          it.print(W / 2, 135, id(font_sm), id(c_dim), TextAlign::CENTER, "Hold bottom button 3 s to turn off");
+        } else {
+          it.print(W / 2, 45, id(font_lg), id(c_fair), TextAlign::CENTER, "Setup");
+          it.print(W / 2, 90, id(font_md), Color::WHITE, TextAlign::CENTER, "Join Wi-Fi: Air Monitor Setup");
+          it.print(W / 2, 118, id(font_md), id(c_dim), TextAlign::CENTER, "Then choose your network");
+        }
+        return;
+      }
+
+      // ---------- Screen 3: diagnostics ----------
+      auto status_color = [&](bool ok, bool bad) -> Color { return bad ? id(c_poor) : (ok ? id(c_good) : id(c_fair)); };
+      bool ens_bad = id(ens).is_failed() || id(ens).status_has_warning();
+      bool ens_ok = !ens_bad && id(eco2).has_state();
+      const char *ens_txt = id(ens).is_failed() ? "not found" : (id(ens).status_has_warning() ? "error" : (ens_ok ? "OK" : "starting up"));
+      bool aht_bad = id(aht).is_failed();
+      bool aht_ok = !aht_bad && id(temp_c).has_state();
+      const char *aht_txt = aht_bad ? "not found" : (aht_ok ? "OK" : "starting up");
+      float up = id(uptime_s).has_state() ? id(uptime_s).state : millis() / 1000.0f;
+
+      it.print(12, 16, id(font_md), Color::WHITE, TextAlign::CENTER_LEFT, "Diagnostics");
+      it.printf(12, 44, id(font_sm), id(c_dim), TextAlign::CENTER_LEFT, "I2C found: %s", id(i2c_found).c_str());
+      it.print(12, 68, id(font_sm), id(c_dim), TextAlign::CENTER_LEFT, "ENS160 (${ens160_address}):");
+      it.print(W - 12, 68, id(font_sm), status_color(ens_ok, ens_bad), TextAlign::CENTER_RIGHT, ens_txt);
+      it.print(12, 90, id(font_sm), id(c_dim), TextAlign::CENTER_LEFT, "AHT21 (0x38):");
+      it.print(W - 12, 90, id(font_sm), status_color(aht_ok, aht_bad), TextAlign::CENTER_RIGHT, aht_txt);
+      it.printf(12, 112, id(font_sm), id(c_dim), TextAlign::CENTER_LEFT, "Uptime: %.0f min", up / 60.0f);
+      if (wifi::global_wifi_component->is_connected())
+        it.printf(12, 134, id(font_sm), id(c_dim), TextAlign::CENTER_LEFT, "Wi-Fi: %s", id(ip_addr).state.c_str());
+      else
+        it.print(12, 134, id(font_sm), id(c_dim), TextAlign::CENTER_LEFT, id(wifi_on) ? "Wi-Fi: not connected" : "Wi-Fi: off");
+      it.print(12, 156, id(font_sm), id(c_dim), TextAlign::CENTER_LEFT, "ENS160 first use: up to 1 hour");
